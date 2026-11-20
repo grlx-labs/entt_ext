@@ -28,6 +28,7 @@ test_common_inc = [
 test_files = {
   'test_ecs_basic':          {'sources': ['test_ecs_basic.cpp']},
   'test_component_observer': {'sources': ['test_component_observer.cpp']},
+  'test_settings_last_good': {'sources': ['test_settings_last_good.cpp']},
 }
 
 foreach name, spec : test_files

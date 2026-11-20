@@ -1,6 +1,12 @@
 #pragma once
 
 #include <entt_ext/ecs_fwd.hpp>
+// The snapshot functions persistent_data_model's load/save/merge dispatch to
+// are defined here (ecs.hpp only declares them), so every user of this header
+// needs it visible at the point they instantiate save/load/merge. Including
+// it here makes this header self-contained instead of leaving a link error
+// for consumers that include it directly.
+#include <entt_ext/ecs_persistence.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -132,14 +138,67 @@ using OutputArchiveType = cereal::PortableBinaryOutputArchive;
 // is a single most-recent-failure artifact, not a rotating history.
 inline void preserve_corrupt_file(std::string const& filename, std::exception const& ex) {
   std::string const corrupt_filename = filename + ".corrupt";
-  spdlog::error("Failed to load settings '{}': {} — preserving as '{}' and starting fresh",
-                filename, ex.what(), corrupt_filename);
+  spdlog::error("Failed to load settings '{}': {} — preserving as '{}'", filename, ex.what(),
+                corrupt_filename);
   std::error_code ec;
   std::filesystem::rename(filename, corrupt_filename, ec);
   if (ec) {
     spdlog::error("Failed to preserve corrupt settings file '{}' as '{}': {}",
                   filename, corrupt_filename, ec.message());
   }
+}
+
+// A known-good backup of a settings file, kept one step behind the live file.
+// It is written after every successful load and save, so it always holds the
+// most recent snapshot that actually deserialized. On the next boot, when the
+// live file fails to deserialize (a crash mid-write, a power loss, a
+// corrupted block), the caller restores this backup and retries before ever
+// handing back an empty registry — which is what otherwise forces the user to
+// re-enter every setting (e.g. every API endpoint) by hand. The fixed name
+// (no timestamp) mirrors .corrupt: this is a single most-recent known-good
+// artifact, not a rotating history.
+inline std::string last_good_path(std::string const& filename) { return filename + ".last_good"; }
+
+// Copy `filename` over its .last_good backup. The live file was just read or
+// written successfully, so it is the new known-good snapshot. Written via a
+// temp file + rename so a crash mid-copy cannot leave a half-written backup
+// that a later boot would restore over a genuinely corrupt live file. A
+// failure here only costs the backup (the live file is already safe); it is
+// logged, not thrown.
+inline void promote_to_last_good(std::string const& filename) {
+  std::string const dest = last_good_path(filename);
+  std::string const tmp  = dest + ".tmp";
+  std::error_code ec;
+  std::filesystem::copy_file(
+      filename, tmp, std::filesystem::copy_options::overwrite_existing, ec);
+  if (ec) {
+    spdlog::warn("Failed to write last good backup '{}': {}", dest, ec.message());
+    return;
+  }
+  std::filesystem::rename(tmp, dest, ec);
+  if (ec) {
+    spdlog::warn("Failed to move last good backup into place '{}': {}", dest, ec.message());
+  }
+}
+
+// If a .last_good backup exists, copy it back over the (corrupt) live file so
+// the caller can re-read it. Returns true when a backup was restored and the
+// read should be retried; false when there is nothing to restore, so the
+// caller falls through to the plain start-fresh path.
+inline bool restore_from_last_good(std::string const& filename) {
+  std::string const src = last_good_path(filename);
+  if (!std::filesystem::exists(src)) {
+    return false;
+  }
+  std::error_code ec;
+  std::filesystem::copy_file(
+      src, filename, std::filesystem::copy_options::overwrite_existing, ec);
+  if (ec) {
+    spdlog::warn("Failed to restore settings from last good backup '{}': {}", src, ec.message());
+    return false;
+  }
+  spdlog::info("Restored settings '{}' from its last good backup", filename);
+  return true;
 }
 
 // Writes to a temp file in the same directory, then rename()s it over the
@@ -171,6 +230,10 @@ asio::awaitable<bool> save(std::string const& filename, entt_ext::ecs const& ecs
                              + "': " + ec.message());
   }
 
+  // The live file is now a known-good snapshot — promote it so the next boot
+  // can recover from it if this one later gets corrupted.
+  promote_to_last_good(filename);
+
   co_return true;
 }
 
@@ -188,43 +251,80 @@ asio::awaitable<void> save_to_stream(std::ostream& os, entt_ext::ecs const& ecs)
   co_await SettingsCollectionT::save(header.version, archive, ecs);
 }
 
+// The outcome of a single settings read: the file deserialized, the backup
+// had to be restored to make it so, or neither could be read.
+enum class read_result {
+  loaded,    // the live file deserialized
+  recovered, // the live file was corrupt; the .last_good backup was restored
+             // and then deserialized
+  failed     // neither the live file nor any backup could be read
+};
+
+// Read a settings file once, promoting it to the .last_good backup on success.
+// Throws on any failure (undecodable file, unknown version).
+template <typename ReadFn>
+asio::awaitable<void> read_settings_file(std::string const& filename, entt_ext::ecs& ecs, ReadFn read) {
+  std::ifstream    ifs(filename, std::ios::binary);
+  InputArchiveType archive(ifs);
+  settings_header  header;
+  archive(header);
+  co_await read(header.version, archive, ecs);
+  promote_to_last_good(filename);
+  co_return;
+}
+
+// A read plus the .last_good recovery: if the live file fails, preserve it as
+// .corrupt, restore the backup over it and try once more. Every co_await lives
+// in this helper's try blocks; the catch blocks only do sync I/O and logging.
+// That matters because GCC rejects co_await inside a catch block of a
+// coroutine returning a non-void awaitable (the "await expressions are not
+// permitted in handlers" error), so the recovery cannot be inlined into the
+// catch of load() or merge() themselves.
+template <typename ReadFn>
+asio::awaitable<read_result> read_with_recovery(std::string const& filename, entt_ext::ecs& ecs, ReadFn read) {
+  try {
+    co_await read_settings_file(filename, ecs, read);
+    co_return read_result::loaded;
+  } catch (std::exception const& ex) {
+    preserve_corrupt_file(filename, ex);
+    if (!restore_from_last_good(filename)) {
+      co_return read_result::failed;
+    }
+  }
+  try {
+    co_await read_settings_file(filename, ecs, read);
+    co_return read_result::recovered;
+  } catch (std::exception const& ex) {
+    // The backup was corrupt too. The original is already preserved in
+    // .corrupt; log and report the failure.
+    spdlog::error("Last good backup for settings '{}' also failed to load: {} — starting fresh", filename,
+                  ex.what());
+    co_return read_result::failed;
+  }
+}
+
 template <typename SettingsCollectionT>
 asio::awaitable<entt_ext::ecs> load(std::string const& filename) {
+
+  using load_fn = asio::awaitable<void> (*)(int, InputArchiveType&, entt_ext::ecs&);
 
   entt_ext::ecs ecs;
   if (!std::filesystem::exists(filename)) {
     co_return ecs;
   }
-
-  try {
-    std::ifstream    ifs(filename, std::ios::binary);
-    InputArchiveType archive(ifs);
-    settings_header  header;
-    archive(header);
-    co_await SettingsCollectionT::load(header.version, archive, ecs);
-  } catch (std::exception const& ex) {
-    preserve_corrupt_file(filename, ex);
-    co_return ecs;
-  }
-
+  co_await read_with_recovery(filename, ecs, static_cast<load_fn>(&SettingsCollectionT::load));
   co_return ecs;
 }
 
 template <typename SettingsCollectionT>
 asio::awaitable<bool> merge(std::string const& filename, entt_ext::ecs& ecs) {
 
+  using merge_fn = asio::awaitable<bool> (*)(int, InputArchiveType&, entt_ext::ecs&);
+
   if (!std::filesystem::exists(filename)) {
     co_return false;
   }
-  try {
-    std::ifstream    ifs(filename, std::ios::binary);
-    InputArchiveType archive(ifs);
-    settings_header  header;
-    archive(header);
-    co_return co_await SettingsCollectionT::merge(header.version, archive, ecs);
-  } catch (std::exception const& ex) {
-    preserve_corrupt_file(filename, ex);
-    co_return false;
-  }
+  co_return co_await read_with_recovery(filename, ecs, static_cast<merge_fn>(&SettingsCollectionT::merge)) !=
+            read_result::failed;
 }
 } // namespace entt_ext

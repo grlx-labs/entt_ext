@@ -208,8 +208,16 @@ public:
         }
       }
     } else {
+      // Clear the component from all previously-mapped entities before
+      // re-populating from the archive. Skip entities that are no longer
+      // valid — they may have been destroyed between the mapping being
+      // created and this merge running (e.g. during a concurrent session
+      // teardown). Calling storage.remove() on an invalid entity triggers
+      // an assertion in sparse_set::index().
       for (auto&& [remote, local] : remloc_) {
-        storage.remove(local);
+        if (reg->valid(local)) {
+          storage.remove(local);
+        }
       }
 
       while (length--) {

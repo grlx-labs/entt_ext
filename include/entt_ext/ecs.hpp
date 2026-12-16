@@ -329,6 +329,8 @@ public:
   using size_type      = typename registry_type::size_type;
   using version_type   = typename registry_type::version_type;
   // using traits_type           = typename registry_type::traits_type;
+  /// Type-erased general purpose container attached to the registry (entt registry context).
+  using context_type           = typename registry_type::context;
   using self_type             = ecs;
   using alloc_traits          = std::allocator_traits<std::allocator<entt_ext::entity>>;
   using adjacency_matrix_type = entt::adjacency_matrix<entt::directed_tag>;
@@ -524,6 +526,18 @@ public:
 
   const entt::registry& registry() const {
     return registry_;
+  }
+
+  /// Direct access to the registry context: a type-erased, type-id-keyed container
+  /// for storing arbitrary application-wide singletons (config, handles, service
+  /// refs) without giving them a dedicated component. Forwarded from entt's
+  /// registry::ctx().
+  [[nodiscard]] context_type& ctx() noexcept {
+    return registry_.ctx();
+  }
+
+  [[nodiscard]] const context_type& ctx() const noexcept {
+    return registry_.ctx();
   }
 
   entt_ext::entity get_global_entity() const {

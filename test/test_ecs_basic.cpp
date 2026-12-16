@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <type_traits>
+
 #include <entt_ext/ecs.hpp>
 
 #include "test_components.hpp"
@@ -113,4 +115,26 @@ TEST_F(EcsBasicTest, ComponentView) {
     EXPECT_TRUE(ecs_instance->any_of<Velocity>(entity));
   }
   EXPECT_EQ(pos_vel_count, 1);
+}
+
+TEST_F(EcsBasicTest, RegistryContext) {
+  auto& ctx = ecs_instance->ctx();
+
+  // Empty to start.
+  EXPECT_FALSE(ctx.contains<int>());
+  EXPECT_EQ(ctx.find<int>(), nullptr);
+
+  // Emplace a type-erased singleton and read it back.
+  ctx.emplace<std::size_t>(42u);
+  EXPECT_TRUE(ctx.contains<std::size_t>());
+  EXPECT_EQ(ctx.get<std::size_t>(), 42u);
+
+  // Const access reflects the same state.
+  const auto& cctx = std::as_const(*ecs_instance).ctx();
+  EXPECT_TRUE(cctx.contains<std::size_t>());
+  EXPECT_EQ(cctx.get<std::size_t>(), 42u);
+
+  // Erase removes it.
+  EXPECT_TRUE(ctx.erase<std::size_t>());
+  EXPECT_FALSE(ctx.contains<std::size_t>());
 }

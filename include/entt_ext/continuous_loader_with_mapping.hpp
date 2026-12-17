@@ -209,13 +209,17 @@ public:
       }
     } else {
       // Clear the component from all previously-mapped entities before
-      // re-populating from the archive. Skip entities that are no longer
-      // valid — they may have been destroyed between the mapping being
-      // created and this merge running (e.g. during a concurrent session
-      // teardown). Calling storage.remove() on an invalid entity triggers
-      // an assertion in sparse_set::index().
+      // re-populating from the archive. remloc_ is shared across all
+      // component types, so an entity mapped for one type may not be a
+      // member of THIS type's sparse set — or may have been destroyed
+      // entirely between the mapping being created and this merge
+      // running. Calling storage.remove() on an entity the set does not
+      // contain triggers an assertion in sparse_set::index(). Guard
+      // with contains() (membership), not reg->valid() (registry
+      // liveness): the latter passes for entities that are alive but
+      // lack this component.
       for (auto&& [remote, local] : remloc_) {
-        if (reg->valid(local)) {
+        if (storage.contains(local)) {
           storage.remove(local);
         }
       }

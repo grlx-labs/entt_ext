@@ -6,6 +6,7 @@
 // be included only from a single per-app instantiation TU that performs
 // `template class sync_client_with_channel<...>` for the app's pack.
 
+#include <entt_ext/sync/client_state_cache.hpp>
 #include <entt_ext/sync_client.hpp>
 
 #include <entt/entity/snapshot.hpp>
@@ -20,9 +21,19 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <memory>
 #include <stdexcept>
 
 namespace entt_ext::sync {
+
+// sync_state and pending_deletes live in ecs::ctx() by value, so every later
+// ctx() insertion (lazy observer registration, first tombstone stamp, ...) can
+// reallocate the context container and invalidate references to them. Store
+// them behind a unique_ptr slot — the same pointer-stable pattern as the
+// component_observer memo — so addresses obtained here stay valid for the
+// client's lifetime.
+using sync_state_slot      = std::unique_ptr<sync_state>;
+using pending_deletes_slot = std::unique_ptr<pending_deletes>;
 
 // ============================================================================
 // Constructor
@@ -38,9 +49,11 @@ sync_client_with_channel<ChannelT, SyncComponentsT...>::sync_client_with_channel
   , rpc_client_(std::forward<ChannelArgs>(channel_args)...)
   , entity_create_strand_(asio::make_strand(ecs_.concurrent_io_context().get_executor())) {
 
-  // Initialize sync state if not present
-  if (!ecs_.template contains<sync_state>()) {
-    ecs_.template get_or_emplace<sync_state>();
+  // Initialize sync state if not present. Two-phase: build the value outside
+  // the context, then move the unique_ptr into the slot, so a ctx insertion
+  // here cannot reallocate mid-construction (see sync_state_slot comment).
+  if (ecs_.ctx().find<sync_state_slot>() == nullptr) {
+    ecs_.ctx().emplace<sync_state_slot>(std::make_unique<sync_state>());
   }
   // Set up automatic synchronization for each component type
   (setup_automatic_sync<SyncComponentsT>(), ...);
@@ -217,9 +230,13 @@ asio::awaitable<bool> sync_client_with_channel<ChannelT, SyncComponentsT...>::ap
 
         // Stamp last-sync here, on the command-channel (main) thread. Doing it
         // on apply_sync_response's own (connect-path / POOL) coroutine raced the
-        // main loop's registry access — a concurrent ecs_.get<sync_state>() +
-        // write while the main thread mutates the registry.
-        ecs.template get<sync_state>().last_sync = response.server_timestamp;
+        // main loop's registry access — a concurrent ctx()-backed sync_state
+        // write while the main thread mutates the registry/context. The slot is
+        // a unique_ptr (sync_state_slot), so the address stays stable even if a
+        // later ctx() insertion reallocates the context container.
+        if (auto* slot = ecs.ctx().find<sync_state_slot>(); slot != nullptr && *slot != nullptr) {
+          (*slot)->last_sync = response.server_timestamp;
+        }
       } catch (std::exception const& ex) {
         spdlog::error("sync_client: snapshot load FAILED (decode/ingest threw): {} — restoring sync state", ex.what());
         loading_snapshot_ = false;
@@ -364,8 +381,9 @@ void sync_client_with_channel<ChannelT, SyncComponentsT...>::copy_component_to_s
 // scaffold TU — see the declarations in sync_client.hpp.
 template <typename ChannelT, typename... SyncComponentsT>
 template <typename ComponentT>
-void sync_client_with_channel<ChannelT, SyncComponentsT...>::collect_mapped_entities(
-    std::vector<entity>& mapped_local, std::vector<entity>& mapped_server, std::unordered_set<entity>& seen) {
+void sync_client_with_channel<ChannelT, SyncComponentsT...>::collect_mapped_entities(std::vector<entity>&        mapped_local,
+                                                                                     std::vector<entity>&        mapped_server,
+                                                                                     std::unordered_set<entity>& seen) {
   using ActualT = unwrap_hierarchy_t<ComponentT>;
   for (auto e : ecs_.template view<ActualT>()) {
     if (seen.contains(e)) {
@@ -382,8 +400,8 @@ void sync_client_with_channel<ChannelT, SyncComponentsT...>::collect_mapped_enti
 
 template <typename ChannelT, typename... SyncComponentsT>
 template <typename ComponentT>
-void sync_client_with_channel<ChannelT, SyncComponentsT...>::save_cached_component(
-    entt::registry& tmp, cereal::PortableBinaryOutputArchive& archive) {
+void sync_client_with_channel<ChannelT, SyncComponentsT...>::save_cached_component(entt::registry&                      tmp,
+                                                                                   cereal::PortableBinaryOutputArchive& archive) {
   using ActualT = unwrap_hierarchy_t<ComponentT>;
   entt::snapshot{tmp}.template get<ActualT>(archive);
   if constexpr (is_with_hierarchy_v<ComponentT>) {
@@ -394,9 +412,10 @@ void sync_client_with_channel<ChannelT, SyncComponentsT...>::save_cached_compone
 
 template <typename ChannelT, typename... SyncComponentsT>
 template <typename ComponentT>
-void sync_client_with_channel<ChannelT, SyncComponentsT...>::save_cached_pending_markers(
-    entt::registry& tmp, cereal::PortableBinaryOutputArchive& archive, std::vector<entity> const& mapped_local,
-    std::vector<entity> const& mapped_server) {
+void sync_client_with_channel<ChannelT, SyncComponentsT...>::save_cached_pending_markers(entt::registry&                      tmp,
+                                                                                         cereal::PortableBinaryOutputArchive& archive,
+                                                                                         std::vector<entity> const&           mapped_local,
+                                                                                         std::vector<entity> const&           mapped_server) {
   using ActualT = unwrap_hierarchy_t<ComponentT>;
   copy_pending_markers_to_server_keyed<ComponentT>(tmp, mapped_local, mapped_server);
   entt::snapshot{tmp}.template get<pending_create<ActualT>>(archive);
@@ -405,9 +424,9 @@ void sync_client_with_channel<ChannelT, SyncComponentsT...>::save_cached_pending
 
 template <typename ChannelT, typename... SyncComponentsT>
 template <typename ComponentT>
-void sync_client_with_channel<ChannelT, SyncComponentsT...>::collect_offline_entities(
-    std::vector<entity>& offline_local, std::unordered_map<entity, std::uint32_t>& local_to_temp,
-    std::unordered_set<entity> const& seen) {
+void sync_client_with_channel<ChannelT, SyncComponentsT...>::collect_offline_entities(std::vector<entity>&                       offline_local,
+                                                                                      std::unordered_map<entity, std::uint32_t>& local_to_temp,
+                                                                                      std::unordered_set<entity> const&          seen) {
   using ActualT = unwrap_hierarchy_t<ComponentT>;
   for (auto e : ecs_.template view<ActualT>()) {
     if (seen.contains(e) || local_to_temp.contains(e)) {
@@ -457,8 +476,15 @@ void sync_client_with_channel<ChannelT, SyncComponentsT...>::save_cached_snapsho
   (save_offline_component<SyncComponentsT>(archive, offline_local, local_to_temp), ...);
 
   // Tombstones for deletes made while offline (or whose entity_destroy RPC
-  // failed) — see entt_ext/sync/pending_changes.hpp.
-  archive(ecs_.template get_or_emplace<pending_deletes>(ecs_.get_global_entity()).entries);
+  // failed) — see entt_ext/sync/pending_changes.hpp. The ctx slot is a
+  // unique_ptr (pending_deletes_slot) so the vector address stays stable; when
+  // it is absent (nothing deleted offline yet) archive an empty local vector —
+  // the positional layout is identical and save_now never mutates ctx.
+  std::vector<pending_deletes::entry> tombstones;
+  if (auto* slot = ecs_.ctx().find<pending_deletes_slot>(); slot != nullptr && *slot != nullptr) {
+    tombstones = (*slot)->entries;
+  }
+  archive(tombstones);
 }
 
 template <typename ChannelT, typename... SyncComponentsT>
@@ -482,11 +508,19 @@ asio::awaitable<void> sync_client_with_channel<ChannelT, SyncComponentsT...>::re
   }
   (load_offline_component<SyncComponentsT>(archive, temp_to_local), ...);
 
-  // Tombstones for deletes made while offline.
+  // Tombstones for deletes made while offline. The ctx slot is a unique_ptr
+  // (pending_deletes_slot), so the vector address stays stable across later
+  // ctx() insertions.
   std::vector<pending_deletes::entry> tombstones;
   archive(tombstones);
   if (!tombstones.empty()) {
-    ecs_.template get_or_emplace<pending_deletes>(ecs_.get_global_entity()).entries = std::move(tombstones);
+    if (auto* slot = ecs_.ctx().find<pending_deletes_slot>(); slot != nullptr && *slot != nullptr) {
+      (*slot)->entries = std::move(tombstones);
+    } else {
+      auto& created    = ecs_.ctx().emplace<pending_deletes_slot>(std::make_unique<pending_deletes>());
+      created->entries = std::move(tombstones);
+    }
+    mark_cache_dirty(ecs_);
   }
 
   co_return;
@@ -498,8 +532,9 @@ asio::awaitable<void> sync_client_with_channel<ChannelT, SyncComponentsT...>::re
 
 template <typename ChannelT, typename... SyncComponentsT>
 template <typename ComponentT>
-void sync_client_with_channel<ChannelT, SyncComponentsT...>::copy_pending_markers_to_server_keyed(
-    entt::registry& tmp, std::vector<entity> const& mapped_local, std::vector<entity> const& mapped_server) {
+void sync_client_with_channel<ChannelT, SyncComponentsT...>::copy_pending_markers_to_server_keyed(entt::registry&            tmp,
+                                                                                                  std::vector<entity> const& mapped_local,
+                                                                                                  std::vector<entity> const& mapped_server) {
   using ActualT = unwrap_hierarchy_t<ComponentT>;
 
   for (std::size_t i = 0; i < mapped_local.size(); ++i) {
@@ -531,8 +566,9 @@ void sync_client_with_channel<ChannelT, SyncComponentsT...>::load_pending_marker
 // ============================================================================
 
 template <typename ChannelT, typename... SyncComponentsT>
-void sync_client_with_channel<ChannelT, SyncComponentsT...>::write_offline_ref(
-    cereal::PortableBinaryOutputArchive& archive, entity target, std::unordered_map<entity, std::uint32_t> const& local_to_temp) {
+void sync_client_with_channel<ChannelT, SyncComponentsT...>::write_offline_ref(cereal::PortableBinaryOutputArchive&             archive,
+                                                                               entity                                           target,
+                                                                               std::unordered_map<entity, std::uint32_t> const& local_to_temp) {
   if (target == entt_ext::null) {
     archive(offline_ref_kind::none);
     return;
@@ -556,7 +592,7 @@ void sync_client_with_channel<ChannelT, SyncComponentsT...>::write_offline_ref(
 
 template <typename ChannelT, typename... SyncComponentsT>
 entt_ext::entity sync_client_with_channel<ChannelT, SyncComponentsT...>::read_offline_ref(cereal::PortableBinaryInputArchive& archive,
-                                                                                          std::vector<entity> const& temp_to_local) {
+                                                                                          std::vector<entity> const&          temp_to_local) {
   offline_ref_kind kind{};
   archive(kind);
   switch (kind) {
@@ -577,9 +613,9 @@ entt_ext::entity sync_client_with_channel<ChannelT, SyncComponentsT...>::read_of
 
 template <typename ChannelT, typename... SyncComponentsT>
 template <typename ComponentT>
-void sync_client_with_channel<ChannelT, SyncComponentsT...>::save_offline_component(
-    cereal::PortableBinaryOutputArchive& archive, std::vector<entity> const& offline_local,
-    std::unordered_map<entity, std::uint32_t> const& local_to_temp) {
+void sync_client_with_channel<ChannelT, SyncComponentsT...>::save_offline_component(cereal::PortableBinaryOutputArchive&             archive,
+                                                                                    std::vector<entity> const&                       offline_local,
+                                                                                    std::unordered_map<entity, std::uint32_t> const& local_to_temp) {
   using ActualT = unwrap_hierarchy_t<ComponentT>;
 
   // Component value.
@@ -759,8 +795,8 @@ asio::awaitable<void> sync_client_with_channel<ChannelT, SyncComponentsT...>::re
   // this runs on the concurrent_io_context, so registry access is hopped
   // to main.
   auto pending = co_await ecs_.invoke_on_main([](entt_ext::ecs& ecs) -> std::vector<pending_deletes::entry> {
-    if (auto* pd = ecs.template try_get<pending_deletes>(ecs.get_global_entity())) {
-      return pd->entries;
+    if (auto* slot = ecs.ctx().find<pending_deletes_slot>(); slot != nullptr && *slot != nullptr) {
+      return (*slot)->entries;
     }
     return {};
   });
@@ -768,8 +804,10 @@ asio::awaitable<void> sync_client_with_channel<ChannelT, SyncComponentsT...>::re
   std::vector<entity> confirmed;
   for (auto const& tomb : pending) {
     try {
-      entity_destroy_request request{.session_id = session_id_, .server_entity = tomb.server_entity, .sync_version = std::chrono::steady_clock::now()};
-      auto response = co_await rpc_client_.template invoke<entity_destroy_response>("entity_destroy", std::move(request));
+      entity_destroy_request request{.session_id    = session_id_,
+                                     .server_entity = tomb.server_entity,
+                                     .sync_version  = std::chrono::steady_clock::now()};
+      auto                   response = co_await rpc_client_.template invoke<entity_destroy_response>("entity_destroy", std::move(request));
       if (response.success) {
         confirmed.push_back(tomb.server_entity);
       } else {
@@ -784,14 +822,19 @@ asio::awaitable<void> sync_client_with_channel<ChannelT, SyncComponentsT...>::re
 
   if (!confirmed.empty()) {
     co_await ecs_.invoke_on_main([confirmed = std::move(confirmed)](entt_ext::ecs& ecs) {
-      if (auto* pd = ecs.template try_get<pending_deletes>(ecs.get_global_entity())) {
-        auto& entries = pd->entries;
+      if (auto* slot = ecs.ctx().find<pending_deletes_slot>(); slot != nullptr && *slot != nullptr) {
+        auto& entries = (*slot)->entries;
         entries.erase(std::remove_if(entries.begin(),
                                      entries.end(),
                                      [&](auto const& e) {
                                        return std::find(confirmed.begin(), confirmed.end(), e.server_entity) != confirmed.end();
                                      }),
-                     entries.end());
+                      entries.end());
+        // The list lives in ctx(), so no component observer fires for this
+        // mutation; stamp the cache dirty marker explicitly. (mark_cache_dirty
+        // may register a component_observer and insert into ctx(); the slot is
+        // a unique_ptr, so `entries` cannot dangle.)
+        mark_cache_dirty(ecs);
       }
       return 0;
     });
@@ -1322,8 +1365,7 @@ void sync_client_with_channel<ChannelT, SyncComponentsT...>::setup_automatic_syn
 
   // Connected to BOTH on_construct and on_update for the same reason as
   // apply_component_update above — the marker is placed with emplace_or_replace.
-  auto apply_component_remove =
-      [](entt_ext::ecs& ecs, entt_ext::entity e, component_remove_request<ComponentT>& request) -> asio::awaitable<void> {
+  auto apply_component_remove = [](entt_ext::ecs& ecs, entt_ext::entity e, component_remove_request<ComponentT>& request) -> asio::awaitable<void> {
     (void)request;
     try {
       // Same window as apply_component_update: the entity can be destroyed
@@ -1385,7 +1427,7 @@ asio::awaitable<entity> sync_client_with_channel<ChannelT, SyncComponentsT...>::
   if (auto it = entity_create_inflight_.find(client_entity); it != entity_create_inflight_.end()) {
     event = it->second; // follower: a leader is already creating this entity
   } else {
-    event     = std::make_shared<entity_create_event>(entity_create_strand_, entity_create_event::time_point::max());
+    event = std::make_shared<entity_create_event>(entity_create_strand_, entity_create_event::time_point::max());
     entity_create_inflight_.emplace(client_entity, event);
     is_leader = true;
   }
@@ -1642,7 +1684,8 @@ void sync_client_with_channel<ChannelT, SyncComponentsT...>::setup_entity_sync()
   observer.on_destroy([this](entt_ext::ecs& ecs, entt_ext::entity e) -> asio::awaitable<void> {
     if (continuous_loader_.contains_local(e)) {
       spdlog::info("sync_client: local entity {} destroyed (mapped→server {}); will notify server + drop mapping",
-                   static_cast<int>(e), static_cast<int>(continuous_loader_.to_remote(e)));
+                   static_cast<int>(e),
+                   static_cast<int>(continuous_loader_.to_remote(e)));
 
       auto sync_version = std::chrono::steady_clock::now();
 
@@ -1706,7 +1749,13 @@ template <typename ChannelT, typename... SyncComponentsT>
 void sync_client_with_channel<ChannelT, SyncComponentsT...>::stamp_pending_delete(entity server_entity) {
   auto const at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
   ecs_.defer([server_entity, at_ms](entt_ext::ecs& ecs) {
-    ecs.template get_or_emplace<pending_deletes>(ecs.get_global_entity()).entries.push_back({server_entity, at_ms});
+    if (auto* slot = ecs.ctx().find<pending_deletes_slot>(); slot != nullptr && *slot != nullptr) {
+      (*slot)->entries.push_back({server_entity, at_ms});
+    } else {
+      auto& created = ecs.ctx().emplace<pending_deletes_slot>(std::make_unique<pending_deletes>());
+      created->entries.push_back({server_entity, at_ms});
+    }
+    mark_cache_dirty(ecs);
   });
 }
 

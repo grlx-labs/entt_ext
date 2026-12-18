@@ -40,9 +40,10 @@
 namespace entt_ext::sync {
 
 namespace detail {
-// Stamped on the global entity by the auto-save observers; consumed by
-// the periodic save system. Local to this header to avoid polluting the
-// app's component namespace.
+// Stamped on the persistence anchor entity by the auto-save observers (and by
+// mark_cache_dirty for the ctx-stored pending_deletes list); consumed by the
+// periodic save system, which views it — so it must stay an entity component.
+// Local to this header to avoid polluting the app's component namespace.
 struct cache_dirty {};
 
 // Cache file header. The payload (save_cached_snapshot) is a positional
@@ -55,6 +56,15 @@ struct cache_dirty {};
 inline constexpr char          cache_magic[]        = "entt_ext_sync_cache";
 inline constexpr std::uint32_t cache_format_version = 1;
 } // namespace detail
+
+// Stamp the auto-save dirty marker. Needed when state the cache persists
+// changes outside a component pool (the ctx-stored pending_deletes list):
+// the sync client calls this at each tombstone mutation. The marker stays an
+// entity component because system<detail::cache_dirty>() views it.
+template <typename EcsT>
+inline void mark_cache_dirty(EcsT& e) {
+  e.template emplace_if_not_exists<detail::cache_dirty>(e.anchor_entity());
+}
 
 template <typename SyncClient, typename... ComponentsT>
 class client_state_cache {
@@ -132,7 +142,7 @@ public:
       // tracked exactly as if the server had just pushed them — a later
       // server snapshot then reuses them instead of duplicating. This is
       // also why we don't use entt::snapshot_loader: EnTT 4.0 asserts an
-      // empty registry, which entt_ext never has (global entity).
+      // empty registry, which entt_ext never has (anchor entity).
       //
       // restore_cached_snapshot is a coroutine (it shares the live
       // remap path). load_now() is intentionally synchronous — called
@@ -209,7 +219,7 @@ private:
 
   void setup_auto_save_observers() {
     auto trigger = [](ecs& e, entity, auto&) {
-      e.template emplace_if_not_exists<detail::cache_dirty>(e.get_global_entity());
+      mark_cache_dirty(e);
     };
 
     auto attach = [this, &trigger]<typename T>() {
@@ -236,13 +246,10 @@ private:
     };
     (attach.template operator()<ComponentsT>(), ...);
 
-    // pending_deletes lives on the global entity (see
-    // entt_ext/sync/pending_changes.hpp) and isn't part of ComponentsT, so
-    // it needs its own dirty-trigger wiring to be captured by the
-    // periodic save.
-    auto& pending_deletes_obs = ecs_.template component_observer<pending_deletes>();
-    pending_deletes_obs.on_construct(trigger);
-    pending_deletes_obs.on_update(trigger);
+    // pending_deletes now lives in ecs::ctx() (see
+    // entt_ext/sync/pending_changes.hpp), so no component observer sees it
+    // change. The sync client stamps the dirty marker explicitly via
+    // mark_cache_dirty() at every tombstone mutation instead.
   }
 
   void register_save_system(double interval) {

@@ -23,7 +23,7 @@ asio::awaitable<void> ecs::load_snapshot(ArchiveT& ar) {
       [&ar, this](auto&& self) {
         asio::post(main_io_context(), [self = std::move(self), &ar, this]() mutable {
           {
-            emplace<loading_tag>(global_entity_);
+            ctx().template emplace<loading_tag>();
             entt::snapshot_loader{registry_}.get<entt_ext::entity>(ar);
 
             // Load components - unwrap with_hierarchy<T> to get actual type T,
@@ -38,7 +38,7 @@ asio::awaitable<void> ecs::load_snapshot(ArchiveT& ar) {
             };
             (load_component.template operator()<ComponentsT>(), ...);
 
-            remove<loading_tag>(global_entity_);
+            ctx().template erase<loading_tag>();
           }
           self.complete();
         });
@@ -80,7 +80,7 @@ asio::awaitable<bool> ecs::merge_snapshot(ArchiveT& ar) {
       [&ar, this](auto&& self) {
         asio::post(main_io_context(), [self = std::move(self), &ar, this]() mutable {
           {
-            emplace<loading_tag>(global_entity_);
+            ctx().template emplace<loading_tag>();
 
             // Load entities
             continuous_loader_.get<entt_ext::entity>(ar);
@@ -143,7 +143,7 @@ asio::awaitable<bool> ecs::merge_snapshot(ArchiveT& ar) {
             };
             (log_component.template operator()<ComponentsT>(), ...);
 
-            remove<loading_tag>(global_entity_);
+            ctx().template erase<loading_tag>();
           }
           self.complete(true);
         });

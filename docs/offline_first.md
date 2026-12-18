@@ -227,7 +227,7 @@ registry verbatim** (`entt::snapshot` of local IDs) and restored it with
 `entt::snapshot_loader`, then layered `save_mapping`/`load_mapping` on
 top. EnTT 4.0's `basic_snapshot_loader` constructor hard-asserts
 `registry.storage<entity>().free_list() == 0` ("Registry must be
-empty"), and `entt_ext::ecs` always owns a global entity (plus any
+empty"), and `entt_ext::ecs` always owns a persistence anchor entity (plus any
 modules imported before the sync client) — so the loader aborts on
 startup the moment a cache file exists.
 
@@ -310,26 +310,30 @@ unchanged), so this ships as a client-only rebuild.
 An entity destroyed offline previously could not be propagated to the
 server — the dying entity can't carry a `pending_delete<T>` marker
 because all its components are gone by the time observers run. The fix
-is a global tombstone list, `entt_ext::sync::pending_deletes` (see
+is a tombstone list in the registry context (`ecs::ctx()`),
+`entt_ext::sync::pending_deletes` (see
 `entt_ext/sync/pending_changes.hpp`):
 
 ```cpp
 struct pending_deletes {
   struct entry {
-    entt_ext::entity server_entity;  // mapped server-side ID at time of delete
-    std::int64_t     at_ms;
+    entt_ext::entity server_entity = entt_ext::null;  // mapped server-side ID at time of delete
+    std::int64_t     at_ms         = 0;
   };
   std::vector<entry> entries;
 };
 ```
 
-Stamped on the global entity by sync_client's `on_destroy` observer
+Stamped in `ecs::ctx()` by sync_client's `on_destroy` observer
 (which translates the local-entity-being-destroyed to its server ID via
 `continuous_loader_.to_remote(e)` BEFORE the entity is gone) whenever
 the entity was synced but the `entity_destroy` RPC can't go out right
 now — offline, or the RPC itself failed (both the observer's own
 fire-and-forget send and reconcile's retry stamp on failure, via a
-shared `stamp_pending_delete` helper). Persisted by `client_state_cache`
+shared `stamp_pending_delete` helper). Because the list no longer lives
+in a component pool, no component observer sees it mutate: each
+mutation stamps the cache dirty marker explicitly via
+`sync::mark_cache_dirty`. Persisted by `client_state_cache`
 alongside everything else. Drained by
 `sync_client::reconcile_pending_deletes` (called from
 `reconcile_pending_changes`, after creates and updates), which replays

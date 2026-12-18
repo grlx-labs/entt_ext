@@ -22,7 +22,7 @@
 //
 // Entity-level deletes can't carry a pending_delete<T> marker the same way
 // (the dying entity's components are gone by the time on_destroy observers
-// run), so they use a separate tombstone list on the *global* entity —
+// run), so they use a separate tombstone list in the registry context —
 // see pending_deletes below.
 
 #include <entt_ext/core.hpp>
@@ -53,15 +53,21 @@ struct pending_update {
 };
 
 // ---------------------------------------------------------------------------
-// pending_deletes — phase 4 follow-up (see docs/offline_first.md). Lives on
-// the global entity, not the dying one: sync_client's entity-destroy
-// observer resolves the entity's server id (continuous_loader_.to_remote)
-// before the mapping is dropped and appends an entry here whenever the
-// entity_destroy RPC can't go out immediately (offline, or the RPC itself
-// failed). Persisted by client_state_cache alongside everything else so the
-// delete survives a process restart; drained by
-// sync_client::reconcile_pending_deletes on the next connect, which retries
+// pending_deletes — phase 4 follow-up (see docs/offline_first.md). Lives in
+// the registry context (ecs::ctx()), not on the dying entity: sync_client's
+// entity-destroy observer resolves the entity's server id
+// (continuous_loader_.to_remote) before the mapping is dropped and appends an
+// entry here whenever the entity_destroy RPC can't go out immediately
+// (offline, or the RPC itself failed). Persisted by client_state_cache
+// alongside everything else so the delete survives a process restart; drained
+// by sync_client::reconcile_pending_deletes on the next connect, which retries
 // the entity_destroy RPC per entry and removes it on success.
+//
+// Because it no longer lives in a component pool, no component observer can
+// see it mutate. Callers must stamp the cache dirty marker explicitly
+// (sync::mark_cache_dirty in sync/client_state_cache.hpp) at each mutation so
+// client_state_cache's periodic save notices. The marker itself remains an
+// entity component: system<detail::cache_dirty>() views it.
 // ---------------------------------------------------------------------------
 struct pending_deletes {
   struct entry {
@@ -79,8 +85,8 @@ struct pending_deletes {
 
 // ---------------------------------------------------------------------------
 // link_state — public enum the app can read to drive a connection status
-// indicator. Maintained on the global entity by sync_client / app code.
-// Phase 5 of the offline-first plan.
+// indicator. Stored in the registry context (ecs::ctx()) by sync_client / app
+// code. Phase 5 of the offline-first plan.
 // ---------------------------------------------------------------------------
 enum class link_state {
   offline,    // not connected and not currently attempting (no config or after a final failure)

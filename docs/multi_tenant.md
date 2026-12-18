@@ -271,7 +271,7 @@ nexus to entt_ext. Nexus keeps working through a thin shim.
 - Gym `user_management_dialog` (admin-only) — gear icon next to the
   link-state badge opens a floating window with the user list, a
   "Create user" form and a per-user "Change password" form.
-- `gym::ecs_sync::rpc_client_ref` exposed on the global entity so the
+- `gym::ecs_sync::rpc_client_ref` exposed in the registry context (`ecs::ctx()`) so the
   dialog can issue RPCs without holding a `client_module` reference.
 
 **Phase E — hardening.** *(in progress)*

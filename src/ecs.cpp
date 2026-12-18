@@ -39,7 +39,7 @@ ecs::ecs(const allocator_type& allocator, std::string const& persistance_filenam
 
 ecs::ecs(ecs&& other) noexcept
   : registry_{std::move(other.registry_)}
-  , global_entity_{std::move(other.global_entity_)}
+  , anchor_entity_{std::move(other.anchor_entity_)}
   , continuous_loader_{std::move(other.continuous_loader_)}
   , running_{other.running_.load()}
   , detached_each_in_flight_{other.detached_each_in_flight_}
@@ -53,7 +53,7 @@ ecs::ecs(ecs&& other) noexcept
 ecs& ecs::operator=(ecs&& other) noexcept {
   if (this != &other) {
     registry_             = std::move(other.registry_);
-    global_entity_        = std::move(other.global_entity_);
+    anchor_entity_        = std::move(other.anchor_entity_);
     continuous_loader_    = std::move(other.continuous_loader_);
     running_.store(other.running_.load());
     detached_each_in_flight_  = other.detached_each_in_flight_;
@@ -161,7 +161,7 @@ void ecs::run(int timeout_ms, size_t concurrency) {
   asio::co_spawn(main_io_ctx, run_update_loop(timeout_ms, concurrency), asio::detached);
 
   if (concurrency > 1) {
-    auto& thread_pool = emplace<asio::thread_pool>(global_entity_, concurrency);
+    auto& thread_pool = ctx().template emplace<asio::thread_pool>(concurrency);
     for (auto i = 0u; i < concurrency; i++) {
       boost::asio::post(thread_pool, [&concurrent_io_ctx]() {
         concurrent_io_ctx.run();
@@ -175,7 +175,7 @@ void ecs::run(int timeout_ms, size_t concurrency) {
   signals.cancel();
   signal_grace.cancel();
   concurrent_work.reset();
-  remove<asio::thread_pool>(global_entity_);
+  ctx().template erase<asio::thread_pool>();
 
   clear();
 
@@ -402,7 +402,7 @@ ecs::entity_type ecs::create_deferred() {
 }
 
 void ecs::save_state() {
-  if (auto settings_filename_ptr = try_get<settings_filename>(global_entity_); settings_filename_ptr) {
+  if (auto const* settings_filename_ptr = ctx().template find<settings_filename>(); settings_filename_ptr) {
     std::ofstream                       ofs(settings_filename_ptr->filename, std::ios::binary);
     cereal::PortableBinaryOutputArchive ar(ofs);
     entt::snapshot{registry_}.get<entt_ext::entity>(ar).template get<state_persistance_header>(ar).template get<main_context_tag>(ar);
@@ -419,19 +419,19 @@ void ecs::load_state(std::string const& filename) {
     continuous_loader_.get<entt_ext::entity>(ar).template get<state_persistance_header>(ar).template get<main_context_tag>(ar);
 
     for (auto [entt] : view<main_context_tag>().each()) {
-      global_entity_ = entt;
+      anchor_entity_ = entt;
       break;
     }
   }
 
-  if (global_entity_ == entt_ext::null) {
-    global_entity_ = create();
-    emplace<state_persistance_header>(global_entity_);
-    emplace<main_context_tag>(global_entity_);
+  if (anchor_entity_ == entt_ext::null) {
+    anchor_entity_ = create();
+    emplace<state_persistance_header>(anchor_entity_);
+    emplace<main_context_tag>(anchor_entity_);
   }
 
   if (!filename.empty()) {
-    emplace<settings_filename>(global_entity_, filename);
+    ctx().template emplace<settings_filename>(settings_filename{filename});
   }
 }
 

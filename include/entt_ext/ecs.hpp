@@ -330,7 +330,7 @@ public:
   using version_type   = typename registry_type::version_type;
   // using traits_type           = typename registry_type::traits_type;
   /// Type-erased general purpose container attached to the registry (entt registry context).
-  using context_type           = typename registry_type::context;
+  using context_type          = typename registry_type::context;
   using self_type             = ecs;
   using alloc_traits          = std::allocator_traits<std::allocator<entt_ext::entity>>;
   using adjacency_matrix_type = entt::adjacency_matrix<entt::directed_tag>;
@@ -492,22 +492,22 @@ public:
 
   template <typename Type, typename... ArgsT>
   decltype(auto) get_or_emplace(ArgsT&&... args) {
-    return get_or_emplace<Type>(global_entity_, std::forward<ArgsT>(args)...);
+    return ctx().template emplace<Type>(std::forward<ArgsT>(args)...);
   }
 
   template <typename Type>
   bool contains() const {
-    return registry_.template any_of<Type>(global_entity_);
+    return ctx().template contains<Type>();
   }
 
   template <typename Type>
   decltype(auto) get() const {
-    return registry_.template get<Type>(global_entity_);
+    return ctx().template get<Type>();
   }
 
   template <typename Type>
   decltype(auto) get() {
-    return registry_.template get<Type>(global_entity_);
+    return ctx().template get<Type>();
   }
 
   void delete_later(const entity_type entt);
@@ -529,9 +529,10 @@ public:
   }
 
   /// Direct access to the registry context: a type-erased, type-id-keyed container
-  /// for storing arbitrary application-wide singletons (config, handles, service
-  /// refs) without giving them a dedicated component. Forwarded from entt's
-  /// registry::ctx().
+  /// for local, non-component, non-networked singletons (config, handles, service
+  /// refs, per-type observer memos). It is invisible to persistence and sync —
+  /// entt::snapshot walks pools/views only — and like registry access it is not
+  /// thread-safe: touch it only from the main thread.
   [[nodiscard]] context_type& ctx() noexcept {
     return registry_.ctx();
   }
@@ -540,12 +541,16 @@ public:
     return registry_.ctx();
   }
 
-  entt_ext::entity get_global_entity() const {
-    return global_entity_;
+  /// The persistence anchor entity. It exists only so the persistence layer has
+  /// something to walk: main_context_tag and state_persistance_header live on it
+  /// and form the on-disk state file layout. Local, non-component, non-networked
+  /// singletons belong in ctx(), not here.
+  [[nodiscard]] entt_ext::entity anchor_entity() const {
+    return anchor_entity_;
   }
 
   bool is_loading() const {
-    return registry_.template any_of<loading_tag>(global_entity_);
+    return ctx().template contains<loading_tag>();
   }
 
   template <typename Type, typename Compare, typename Sort = entt::std_sort, typename... Args>
@@ -569,23 +574,26 @@ public:
   }
 
   template <typename Type>
-  void dispatch_on_construct(registry_type& registry, entt_ext::entity entt) {
-    for (auto [_, component] : registry.template view<entt_ext::component_observer<Type, self_type>>().each()) {
-      component.dispatch_on_construct(*this, entt);
+  void dispatch_on_construct([[maybe_unused]] registry_type& registry, entt_ext::entity entt) {
+    using slot_type = std::unique_ptr<entt_ext::component_observer<Type, self_type>>;
+    if (auto* slot = ctx().template find<slot_type>(); slot != nullptr && *slot != nullptr) {
+      (*slot)->dispatch_on_construct(*this, entt);
     }
   }
 
   template <typename Type>
-  void dispatch_on_destroy(registry_type& registry, entt_ext::entity entt) {
-    for (auto [_, component] : registry.template view<entt_ext::component_observer<Type, self_type>>().each()) {
-      component.dispatch_on_destroy(*this, entt);
+  void dispatch_on_destroy([[maybe_unused]] registry_type& registry, entt_ext::entity entt) {
+    using slot_type = std::unique_ptr<entt_ext::component_observer<Type, self_type>>;
+    if (auto* slot = ctx().template find<slot_type>(); slot != nullptr && *slot != nullptr) {
+      (*slot)->dispatch_on_destroy(*this, entt);
     }
   }
 
   template <typename Type>
-  void dispatch_on_update(registry_type& registry, entt_ext::entity entt) {
-    for (auto [_, component] : registry.template view<entt_ext::component_observer<Type, self_type>>().each()) {
-      component.dispatch_on_update(*this, entt);
+  void dispatch_on_update([[maybe_unused]] registry_type& registry, entt_ext::entity entt) {
+    using slot_type = std::unique_ptr<entt_ext::component_observer<Type, self_type>>;
+    if (auto* slot = ctx().template find<slot_type>(); slot != nullptr && *slot != nullptr) {
+      (*slot)->dispatch_on_update(*this, entt);
     }
   }
 
@@ -713,8 +721,7 @@ public:
   // and broke both invariants above. If the channel is full (default 1000
   // slots), we fall back to co_spawn+async_send; that path no longer preserves
   // strict order, so a warning is logged. Bump command_channel_size if seen.
-  inline void defer(std::move_only_function<void(ecs&)> func,
-                    std::source_location loc = std::source_location::current()) {
+  inline void defer(std::move_only_function<void(ecs&)> func, std::source_location loc = std::source_location::current()) {
     deferred_command cmd{.operation      = deferred_command::op_type::custom,
                          .entity         = entt_ext::null,
                          .component_type = 0,
@@ -735,7 +742,9 @@ public:
     // burst points at the producer call site. Without this we can only see
     // "the channel is full" with no hint of which defer site is filling it.
     spdlog::warn("ecs::defer: command_channel full from {}:{} ({}), falling back to async_send (ordering not preserved on this path)",
-                  loc.file_name(), loc.line(), loc.function_name());
+                 loc.file_name(),
+                 loc.line(),
+                 loc.function_name());
     asio::co_spawn(
         concurrent_io_context(),
         [this, cmd = std::move(cmd)]() mutable -> asio::awaitable<void> {
@@ -747,19 +756,17 @@ public:
 
   // Defers an async function to be executed on the ECS command queue.
   // See defer() above for the ordering contract and try_send rationale.
-  inline void defer_awaitable(std::move_only_function<asio::awaitable<void>(ecs&)> func,
-                          std::source_location loc = std::source_location::current()) {
-    deferred_command cmd{.operation      = deferred_command::op_type::custom,
-                         .entity         = entt_ext::null,
-                         .component_type = 0,
-                         .executor       = std::move(func)};
+  inline void defer_awaitable(std::move_only_function<asio::awaitable<void>(ecs&)> func, std::source_location loc = std::source_location::current()) {
+    deferred_command cmd{.operation = deferred_command::op_type::custom, .entity = entt_ext::null, .component_type = 0, .executor = std::move(func)};
 
     if (command_channel_.try_send(boost::system::error_code{}, std::move(cmd))) {
       return;
     }
 
     spdlog::warn("ecs::defer_awaitable: command_channel full from {}:{} ({}), falling back to async_send (ordering not preserved on this path)",
-                  loc.file_name(), loc.line(), loc.function_name());
+                 loc.file_name(),
+                 loc.line(),
+                 loc.function_name());
     asio::co_spawn(
         concurrent_io_context(),
         [this, cmd = std::move(cmd)]() mutable -> asio::awaitable<void> {
@@ -778,9 +785,13 @@ public:
   // routed through the command channel so the decrement also lands on the main
   // executor (via process_command_channel) after the handler returns. Both ends
   // are therefore serialized on the single main thread — no atomic needed.
-  void                      detached_each_acquire() noexcept { ++detached_each_in_flight_; }
-  [[nodiscard]] std::size_t detached_each_in_flight() const noexcept { return detached_each_in_flight_; }
-  auto                      detached_each_release_deferred() -> asio::awaitable<void>;
+  void detached_each_acquire() noexcept {
+    ++detached_each_in_flight_;
+  }
+  [[nodiscard]] std::size_t detached_each_in_flight() const noexcept {
+    return detached_each_in_flight_;
+  }
+  auto detached_each_release_deferred() -> asio::awaitable<void>;
 
   void run(int timeout_ms = 16, size_t concurrency = std::thread::hardware_concurrency());
 
@@ -890,8 +901,12 @@ public:
   // pressure with no useful effect. Caller is responsible for clearing the
   // flag when the bulk path completes. Not thread-safe: set/clear only from
   // the same executor (typically the command channel processor thread).
-  void set_async_observers_muted(bool muted) noexcept { async_observers_muted_ = muted; }
-  bool async_observers_muted() const noexcept { return async_observers_muted_; }
+  void set_async_observers_muted(bool muted) noexcept {
+    async_observers_muted_ = muted;
+  }
+  bool async_observers_muted() const noexcept {
+    return async_observers_muted_;
+  }
 
 private:
   // Helper to register cleanup and add child to parent's children set
@@ -973,44 +988,60 @@ private:
   void register_children_cleanup_handler();
 
 private:
-  registry_type                                                     registry_;
-  entt_ext::entity                                                  global_entity_ = entt_ext::null;
-  continuous_loader_with_mapping<registry_type>                     continuous_loader_;
-  asio::io_context                                                  main_io_context_       = asio::io_context{};
-  asio::io_context                                                  concurrent_io_context_ = asio::io_context{};
+  registry_type                                 registry_;
+  entt_ext::entity                              anchor_entity_ = entt_ext::null;
+  continuous_loader_with_mapping<registry_type> continuous_loader_;
+  asio::io_context                              main_io_context_       = asio::io_context{};
+  asio::io_context                              concurrent_io_context_ = asio::io_context{};
   // Atomic so stop() is safe from any thread; run_update_loop polls it once per tick.
-  std::atomic<bool>                                                 running_                 = true;
-  std::size_t                                                       detached_each_in_flight_ = 0;
-  std::size_t                                                       command_channel_size_;
-  command_channel                                                   command_channel_;
+  std::atomic<bool> running_                 = true;
+  std::size_t       detached_each_in_flight_ = 0;
+  std::size_t       command_channel_size_;
+  command_channel   command_channel_;
   // process_command_channel() must be spawned exactly once per instance.
   // run() and poll() are both entry points, so the guard lives here rather
   // than at either call site.
-  bool                                                              command_processor_started_ = false;
-  std::unordered_set<entt::id_type>                                 registered_cleanup_handlers_;
+  bool                              command_processor_started_ = false;
+  std::unordered_set<entt::id_type> registered_cleanup_handlers_;
   // Set to true during bulk-load paths to suppress async observer queueing.
   // See set_async_observers_muted() for rationale. Single-thread access only.
-  bool                                                              async_observers_muted_ = false;
+  bool async_observers_muted_ = false;
 };
 
 template <typename T, typename... ArgsT>
 auto get_or_emplace(entt_ext::ecs& ecs, ArgsT&&... args) -> T& {
-  return ecs.get_or_emplace<T>(ecs.get_global_entity(), std::forward<ArgsT>(args)...);
+  return ecs.get_or_emplace<T>(std::forward<ArgsT>(args)...);
 }
 
 template <typename T>
 auto get(entt_ext::ecs& ecs) -> T& {
-  return ecs.get<T>(ecs.get_global_entity());
+  return ecs.get<T>();
 }
 
 template <typename T>
 decltype(auto) import(entt_ext::ecs& ecs) {
-  return ecs.get_or_emplace<module_wrapper<T, decltype(ecs)>>(ecs);
+  using wrapper_type = module_wrapper<T, decltype(ecs)>;
+  using slot_type    = std::unique_ptr<wrapper_type>;
+
+  // Two-phase construction: build the wrapper — and therefore run T's
+  // constructor — OUTSIDE the context first, then move the unique_ptr into
+  // the slot. A module constructor that touches ctx() (sync_state memos,
+  // observer registrations, service refs) reallocates the context container;
+  // doing that inside ctx().emplace() while the outer node is still under
+  // construction corrupts the map. The unique_ptr slot also keeps the wrapper's
+  // address stable across later context insertions.
+  if (auto* slot = ecs.ctx().template find<slot_type>(); slot != nullptr && *slot != nullptr) {
+    return **slot;
+  }
+  auto  value = std::make_unique<wrapper_type>(ecs);
+  auto& slot  = ecs.ctx().template emplace<slot_type>(std::move(value));
+  return *slot;
 }
 
 template <typename T>
 decltype(auto) module(entt_ext::ecs& ecs) {
-  return ecs.get<module_wrapper<T, decltype(ecs)>>();
+  using slot_type = std::unique_ptr<module_wrapper<T, decltype(ecs)>>;
+  return *ecs.ctx().template get<slot_type>();
 }
 
 // Include system.hpp to get system_builder definition
@@ -1061,31 +1092,22 @@ template <typename Type>
 inline decltype(auto) ecs::component_observer() {
 
   using component_observer_type = entt_ext::component_observer<Type, self_type>;
+  using observer_slot_type      = std::unique_ptr<component_observer_type>;
 
-  if (auto observer_ptr = registry_.template try_get<component_observer_type>(global_entity_); observer_ptr != nullptr) {
-    return *observer_ptr;
+  // The memo lives in the registry context, one slot per Type. The observer is
+  // held behind a unique_ptr so its address stays stable when the context
+  // container reallocates (e.g. a dispatch body lazily registers another type),
+  // and observers hold no pool reference they would dangle from.
+  if (auto* slot = ctx().template find<observer_slot_type>(); slot != nullptr && *slot != nullptr) {
+    return **slot;
   }
 
   registry_.template on_construct<Type>().template connect<&ecs::dispatch_on_construct<Type>>(*this);
   registry_.template on_destroy<Type>().template connect<&ecs::dispatch_on_destroy<Type>>(*this);
   registry_.template on_update<Type>().template connect<&ecs::dispatch_on_update<Type>>(*this);
 
-  return registry_.template emplace<component_observer_type>(global_entity_, *this, global_entity_);
-
-  // using component_observer_type = entt_ext::component_observer<Type, self_type>;
-
-  // auto view = registry_.template view<component_observer_type>();
-  // if (view.begin() == view.end()) {
-  //   // spdlog::debug("Registering component {}", type_name<Type>());
-  //   auto           entity    = create();
-  //   decltype(auto) component = registry_.template emplace<component_observer_type>(entity, *this, entity);
-  //   registry_.template on_construct<Type>().template connect<&ecs::dispatch_on_construct<Type>>(*this);
-  //   registry_.template on_destroy<Type>().template connect<&ecs::dispatch_on_destroy<Type>>(*this);
-  //   registry_.template on_update<Type>().template connect<&ecs::dispatch_on_update<Type>>(*this);
-
-  //   return component;
-  // }
-  // return view.template get<component_observer_type>(view.front());
+  auto& slot = ctx().template emplace<observer_slot_type>(std::make_unique<component_observer_type>(*this, anchor_entity_));
+  return *slot;
 }
 
 template <typename Type, typename... Args>

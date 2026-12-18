@@ -290,11 +290,6 @@ struct sync_state {
   std::unordered_set<entity>            dirty_entities; // Server-side dirty entities
   std::unordered_set<entity>            client_dirty;   // Client-side entities that need to be pushed
   std::unordered_set<std::string>       synchronized_component_types;
-
-  template <typename Archive>
-  void serialize(Archive& archive) {
-    archive(last_sync, last_push, dirty_entities, client_dirty, synchronized_component_types);
-  }
 };
 
 // Entity creation request - clients use this to request server entities

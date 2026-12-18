@@ -138,3 +138,62 @@ TEST_F(EcsBasicTest, RegistryContext) {
   EXPECT_TRUE(ctx.erase<std::size_t>());
   EXPECT_FALSE(ctx.contains<std::size_t>());
 }
+
+// Regression test for the ctx-reentrancy blocker: entt_ext::import<T>()
+// constructs module_wrapper<T, ecs> (and therefore runs T's constructor)
+// inside ctx().emplace. A module constructor that touches ctx() — the sync
+// client's sync_state memo, component_observer registrations, service refs —
+// reallocates the context dense_map while the outer node is still under
+// construction, corrupting the map. import<> must build the wrapper outside
+// the context first, then move it into a stable unique_ptr slot.
+namespace {
+
+// A singleton the module reads through ctx() — stands in for sync_state /
+// observer memos that a real module's constructor initializes.
+struct module_probe {
+  int value = 0;
+};
+
+// A module whose constructor touches ctx(), exactly like client_module does.
+struct ctx_touching_module {
+  explicit ctx_touching_module(entt_ext::ecs& ecs) {
+    // Read through ctx() while the outer ctx().emplace is mid-insertion.
+    if (auto* probe = ecs.ctx().find<module_probe>(); probe != nullptr) {
+      probe->value += 1;
+    }
+    // And write a new ctx entry — the reallocation case.
+    if (ecs.ctx().find<std::size_t>() == nullptr) {
+      ecs.ctx().emplace<std::size_t>(7u);
+    }
+    // Register an observer, which lazily ctx().emplace<>s its own memo slot.
+    ecs.component_observer<Position>();
+  }
+};
+
+} // namespace
+
+TEST_F(EcsBasicTest, ImportModuleWhoseConstructorTouchesContext) {
+  // Pre-populate the context so the dense_map is non-empty and its
+  // reallocation-on-insert path is exercised.
+  ecs_instance->ctx().emplace<module_probe>();
+
+  auto& wrapper = entt_ext::import<ctx_touching_module>(*ecs_instance);
+  EXPECT_TRUE(ecs_instance->valid(wrapper.entity));
+
+  // The module ran: it observed the pre-existing entry and added a new one.
+  auto* probe = ecs_instance->ctx().find<module_probe>();
+  ASSERT_NE(probe, nullptr);
+  EXPECT_NE(probe->value, 0);
+  EXPECT_TRUE(ecs_instance->ctx().contains<std::size_t>());
+
+  // Importing twice returns the same instance and does not re-run the ctor.
+  auto& again = entt_ext::import<ctx_touching_module>(*ecs_instance);
+  EXPECT_EQ(&again, &wrapper);
+  probe = ecs_instance->ctx().find<module_probe>();
+  ASSERT_NE(probe, nullptr);
+  EXPECT_NE(probe->value, 0);
+
+  // module<>() resolves to the same instance.
+  auto& via_module = entt_ext::module<ctx_touching_module>(*ecs_instance);
+  EXPECT_EQ(&via_module, &wrapper);
+}

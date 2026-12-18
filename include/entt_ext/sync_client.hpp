@@ -196,7 +196,7 @@ public:
   // server snapshot reuses the restored entities instead of duplicating
   // them. Neither requires an empty registry (unlike entt::snapshot_loader,
   // which EnTT 4.0 hard-asserts — incompatible with entt_ext's always-present
-  // global entity).
+  // anchor entity).
   void save_cached_snapshot(cereal::PortableBinaryOutputArchive& archive);
 
   asio::awaitable<void> restore_cached_snapshot(cereal::PortableBinaryInputArchive& archive);

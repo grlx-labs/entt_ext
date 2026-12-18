@@ -988,16 +988,23 @@ private:
   void register_children_cleanup_handler();
 
 private:
-  registry_type                                 registry_;
-  entt_ext::entity                              anchor_entity_ = entt_ext::null;
-  continuous_loader_with_mapping<registry_type> continuous_loader_;
-  asio::io_context                              main_io_context_       = asio::io_context{};
-  asio::io_context                              concurrent_io_context_ = asio::io_context{};
+  // Declaration order is load-bearing: members are destroyed in REVERSE
+  // declaration order. Modules live in the registry context, and they hold
+  // asio objects (strands, timers, sockets) whose internal state was
+  // allocated from the io_contexts' execution_context allocators — so the
+  // registry (and everything it owns) MUST be destroyed while both io
+  // contexts are still alive. Declaring the contexts last used to destroy
+  // them first, and every shutdown then freed a strand through a dead
+  // allocator (SIGSEGV in strand::~strand -> allocator::deallocate).
+  asio::io_context main_io_context_       = asio::io_context{};
+  asio::io_context concurrent_io_context_ = asio::io_context{};
   // Atomic so stop() is safe from any thread; run_update_loop polls it once per tick.
   std::atomic<bool> running_                 = true;
   std::size_t       detached_each_in_flight_ = 0;
   std::size_t       command_channel_size_;
-  command_channel   command_channel_;
+  // Constructed from main_io_context(), so it must follow it (and
+  // command_channel_size_, which its constructor reads).
+  command_channel command_channel_;
   // process_command_channel() must be spawned exactly once per instance.
   // run() and poll() are both entry points, so the guard lives here rather
   // than at either call site.
@@ -1006,6 +1013,11 @@ private:
   // Set to true during bulk-load paths to suppress async observer queueing.
   // See set_async_observers_muted() for rationale. Single-thread access only.
   bool async_observers_muted_ = false;
+  // Registry LAST so it is destroyed FIRST — before the io contexts it (via
+  // its modules' asio objects) depends on.
+  registry_type                                 registry_;
+  entt_ext::entity                              anchor_entity_ = entt_ext::null;
+  continuous_loader_with_mapping<registry_type> continuous_loader_;
 };
 
 template <typename T, typename... ArgsT>

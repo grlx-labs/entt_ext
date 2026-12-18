@@ -52,12 +52,12 @@ ecs::ecs(ecs&& other) noexcept
 
 ecs& ecs::operator=(ecs&& other) noexcept {
   if (this != &other) {
-    registry_             = std::move(other.registry_);
-    anchor_entity_        = std::move(other.anchor_entity_);
-    continuous_loader_    = std::move(other.continuous_loader_);
+    registry_          = std::move(other.registry_);
+    anchor_entity_     = std::move(other.anchor_entity_);
+    continuous_loader_ = std::move(other.continuous_loader_);
     running_.store(other.running_.load());
-    detached_each_in_flight_  = other.detached_each_in_flight_;
-    command_channel_size_     = other.command_channel_size_;
+    detached_each_in_flight_ = other.detached_each_in_flight_;
+    command_channel_size_    = other.command_channel_size_;
     // Note: io_contexts and command_channel cannot be moved/assigned
     // The moved-to object keeps its own io_contexts and command_channel
     registered_cleanup_handlers_ = std::move(other.registered_cleanup_handlers_);
@@ -126,9 +126,9 @@ void ecs::run(int timeout_ms, size_t concurrency) {
   // manager's SIGTERM can hang on it. Handlers bail on error so the cancel at
   // teardown never touches the locals they reference.
   static constexpr auto k_signal_grace = std::chrono::seconds(5);
-  asio::signal_set   signals(main_io_ctx, SIGINT, SIGTERM);
-  asio::steady_timer signal_grace(main_io_ctx);
-  auto               hard_stop = [this]() {
+  asio::signal_set      signals(main_io_ctx, SIGINT, SIGTERM);
+  asio::steady_timer    signal_grace(main_io_ctx);
+  auto                  hard_stop = [this]() {
     concurrent_io_context().stop();
     main_io_context().stop();
   };
@@ -177,7 +177,16 @@ void ecs::run(int timeout_ms, size_t concurrency) {
   concurrent_work.reset();
   ctx().template erase<asio::thread_pool>();
 
+  // The final wipe destroys every entity of every pool at once. Each destroy
+  // would queue async observer bodies (server-removal RPCs etc.) into a
+  // command channel that is already closed and an io context that is already
+  // stopped — the queueing only ever produced the "command_channel full ...
+  // falling back to async_send" warning flood at exit, with no way for any
+  // of it to run. Mute the async observers for the teardown wipe; sync
+  // observers still fire.
+  set_async_observers_muted(true);
   clear();
+  set_async_observers_muted(false);
 
 #else // __EMSCRIPTEN__
 
@@ -383,13 +392,13 @@ asio::awaitable<void> ecs::process_command_channel() {
 // after the handler has returned.
 auto ecs::detached_each_release_deferred() -> asio::awaitable<void> {
   deferred_command cmd{.operation      = deferred_command::op_type::custom,
-                        .entity         = entt_ext::null,
-                        .component_type = 0,
-                        .executor       = [](ecs& ecs_ref) -> asio::awaitable<void> {
-                          if (ecs_ref.detached_each_in_flight_ > 0)
-                            --ecs_ref.detached_each_in_flight_;
-                          co_return;
-                        }};
+                       .entity         = entt_ext::null,
+                       .component_type = 0,
+                       .executor       = [](ecs& ecs_ref) -> asio::awaitable<void> {
+                         if (ecs_ref.detached_each_in_flight_ > 0)
+                           --ecs_ref.detached_each_in_flight_;
+                         co_return;
+                       }};
 
   co_await command_channel_.async_send(boost::system::error_code{}, std::move(cmd), asio::use_awaitable);
   co_return;
